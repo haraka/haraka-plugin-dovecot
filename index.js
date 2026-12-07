@@ -9,6 +9,8 @@ export function register() {
   this.load_dovecot_ini()
   this.register_hook('rcpt', 'check_rcpt_on_dovecot')
   this.register_hook('mail', 'check_mail_on_dovecot')
+  this.register_hook('queue', 'queue_to_lmtp')
+  this.register_hook('get_mx', 'lmtp_mx')
 }
 
 export function load_dovecot_ini() {
@@ -17,6 +19,20 @@ export function load_dovecot_ini() {
     { booleans: ['+main.check_outbound'] },
     () => this.load_dovecot_ini(),
   )
+  for (const [name, section] of Object.entries(this.cfg)) {
+    if (section?.lmtp_port !== undefined && !valid_port(section.lmtp_port)) {
+      this.logerror(`[${name}] lmtp_port=${section.lmtp_port} is not a port`)
+    }
+  }
+}
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+function valid_port(value) {
+  const port = Number(value)
+  return Number.isInteger(port) && port > 0 && port < 65536
 }
 
 /**
@@ -78,6 +94,7 @@ export async function check_rcpt_on_dovecot(next, connection, params) {
 
   // Haraka accepts a relaying client's recipients when no plugin decides
   if (connection.relaying) {
+    await this.mark_relayed_lmtp(connection, txn, domain, rcpt.address)
     if (txn.notes.local_sender) {
       txn.results.add(this, { pass: 'relaying local_sender' })
       return next(OK)
@@ -97,6 +114,7 @@ export async function check_rcpt_on_dovecot(next, connection, params) {
 
   if (found) {
     txn.results.add(this, { pass: 'rcpt.found' })
+    if (this.lmtp_options(domain)) this.deliver_by_lmtp(txn, domain)
     return next(OK)
   }
 
@@ -106,13 +124,43 @@ export async function check_rcpt_on_dovecot(next, connection, params) {
 }
 
 /**
- * The socket for domain: its own [domain] section, else [main].
+ * Marks a relaying client's recipient for LMTP when Dovecot finds it, so
+ * mail between local users isn't sent to this host's own MX.
+ * @param {any} connection
+ * @param {any} txn
+ * @param {string} domain
+ * @param {string} email
+ */
+export async function mark_relayed_lmtp(connection, txn, domain, email) {
+  if (!this.lmtp_options(domain)) return
+  try {
+    if (await this.is_dovecot_user(connection, domain, email)) {
+      txn.results.add(this, { pass: 'rcpt.relaying.found' })
+      this.deliver_by_lmtp(txn, domain)
+    }
+  } catch (err) {
+    // the recipient is still accepted, and its MX tried
+    connection.logerror(this, err.message)
+    txn.results.add(this, { err: `rcpt: ${err.message}` })
+  }
+}
+
+/**
+ * @param {string} domain
+ * @returns {Record<string, any>[]} domain's own section, if any, then [main]
+ */
+export function config_sections(domain) {
+  const own = Object.hasOwn(this.cfg, domain) ? this.cfg[domain] : undefined
+  return [own, this.cfg.main].filter(Boolean)
+}
+
+/**
+ * The auth-userdb socket for domain: its own [domain] section, else [main].
  * @param {string} domain
  * @returns {{ path?: string, host?: string, port?: number }}
  */
 export function dovecot_socket_options(domain) {
-  const sources = [this.cfg[domain], this.cfg.main].filter(Boolean)
-  for (const src of sources) {
+  for (const src of this.config_sections(domain)) {
     if (src.path) return { path: src.path }
     if (src.host || src.port) {
       const opts = {}
@@ -122,6 +170,83 @@ export function dovecot_socket_options(domain) {
     }
   }
   return {}
+}
+
+/**
+ * Dovecot's LMTP socket for domain: its own [domain] section, else [main].
+ * @param {string} domain
+ * @returns {{ path: string } | { host: string, port: number } | undefined} undefined when LMTP isn't set up
+ */
+export function lmtp_options(domain) {
+  for (const src of this.config_sections(domain)) {
+    if (src.lmtp_path) return { path: src.lmtp_path }
+    if (src.lmtp_host || src.lmtp_port) {
+      if (src.lmtp_port !== undefined && !valid_port(src.lmtp_port)) return
+      return {
+        host: src.lmtp_host || '127.0.0.1',
+        port: src.lmtp_port === undefined ? 24 : Number(src.lmtp_port),
+      }
+    }
+  }
+}
+
+/**
+ * Marks domain's recipients for delivery to Dovecot by LMTP.
+ * @param {any} txn
+ * @param {string} domain
+ */
+export function deliver_by_lmtp(txn, domain) {
+  // notes are saved in the outbound queue file, so this is a plain array
+  txn.notes.dovecot_lmtp ??= []
+  if (!txn.notes.dovecot_lmtp.includes(domain)) {
+    txn.notes.dovecot_lmtp.push(domain)
+  }
+}
+
+/**
+ * Queues a message to outbound, which asks lmtp_mx where to deliver it, when
+ * every recipient's domain is marked for LMTP. Any other message, or one
+ * another plugin set queue.wants for, is left to the other queue plugins.
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ */
+export function queue_to_lmtp(next, connection) {
+  const txn = connection?.transaction
+  const marked = txn?.notes.dovecot_lmtp
+  if (!marked?.length) return next()
+  if (txn.notes.get('queue.wants')) return next()
+
+  const all_marked = txn.rcpt_to.every((r) =>
+    marked.includes(r.host?.toLowerCase()),
+  )
+  if (!all_marked) {
+    txn.results.add(this, { msg: 'queue: not every recipient is by LMTP' })
+    return next()
+  }
+
+  this.outbound ??= this.haraka_require('outbound')
+  this.outbound.send_trans_email(txn, next)
+}
+
+/**
+ * Routes a domain whose recipients Dovecot found to its LMTP socket. Other
+ * domains fall through to an MX lookup.
+ * @param {(code?: number, mx?: object) => void} next
+ * @param {any} hmail
+ * @param {string} domain
+ */
+export function lmtp_mx(next, hmail, domain) {
+  const name = domain?.toLowerCase()
+  if (!name || !hmail?.todo?.notes?.dovecot_lmtp?.includes(name)) return next()
+
+  // An MX lookup would find this host: wait for LMTP to be set up again
+  const options = this.lmtp_options(name)
+  if (!options) return next(DENYSOFT, `LMTP for ${name} is not set up`)
+
+  const mx = { using_lmtp: true, priority: 0, exchange: '127.0.0.1', port: 24 }
+  if ('path' in options) mx.path = options.path
+  else Object.assign(mx, { exchange: options.host, port: options.port })
+  next(OK, mx)
 }
 
 /**
