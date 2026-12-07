@@ -1,112 +1,116 @@
-'use strict'
+import net from 'node:net'
 
-const net = require('node:net')
+import { DENYSOFT, OK } from '@haraka/constants'
 
-exports.register = function () {
+// a USER reply is one line of userdb fields
+const MAX_LINE = 64 * 1024
+
+export function register() {
   this.load_dovecot_ini()
   this.register_hook('rcpt', 'check_rcpt_on_dovecot')
   this.register_hook('mail', 'check_mail_on_dovecot')
 }
 
-exports.load_dovecot_ini = function () {
+export function load_dovecot_ini() {
   this.cfg = this.config.get(
     'dovecot.ini',
     { booleans: ['+main.check_outbound'] },
-    () => {
-      this.load_dovecot_ini()
-    },
+    () => this.load_dovecot_ini(),
   )
 }
 
-exports.check_mail_on_dovecot = async function (next, connection, params) {
-  if (!this.cfg.main.check_outbound) return next()
-
-  const addr = params?.[0]
-  if (!addr) return next()
+/**
+ * With check_outbound, a relaying client's sender is looked up, and a user
+ * is marked as notes.local_sender for this and other plugins.
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ * @param {[{ address?: string, host?: string | null } | undefined, ...any[]]} params
+ */
+export async function check_mail_on_dovecot(next, connection, params) {
+  if (!this.cfg.main.check_outbound || !connection.relaying) return next()
 
   const txn = connection.transaction
-  if (!txn) return next()
+  const addr = params?.[0]
+  if (!txn || !addr) return next()
 
-  const email = addr.address
-  if (!email) {
-    // likely an IP with relaying permission
+  if (!addr.address) {
     txn.results.add(this, { skip: 'mail_from.null', emit: true })
     return next()
   }
-
   const domain = addr.host?.toLowerCase()
-  if (!domain) return next()
+  if (!domain) {
+    txn.results.add(this, { skip: 'mail_from.no_domain', emit: true })
+    return next()
+  }
 
-  let result
+  let found
   try {
-    result = await this.get_dovecot_response(connection, domain, email)
+    found = await this.is_dovecot_user(connection, domain, addr.address)
   } catch (err) {
-    txn.results.add(this, { err })
-    return next(DENYSOFT, err.message)
-  }
-
-  // the MAIL FROM sender is verified as a local address
-  if (result[0] === OK) {
-    txn.results.add(this, { pass: `mail_from.${result[1]}` })
-    txn.notes.local_sender = true
+    // Haraka accepts a relaying client's recipients anyway: don't defer
+    connection.logerror(this, err.message)
+    txn.results.add(this, { err: `mail_from: ${err.message}` })
     return next()
   }
 
-  if (result[0] === undefined) {
-    txn.results.add(this, { err: `mail_from.${result[1]}` })
+  if (!found) {
+    txn.results.add(this, { msg: 'mail_from.notfound' })
     return next()
   }
 
-  txn.results.add(this, { msg: `mail_from.${result[1]}` })
-  next(CONT, `mail_from.${result[1]}`)
+  txn.results.add(this, { pass: 'mail_from.found' })
+  txn.notes.local_sender = true
+  next()
 }
 
-exports.check_rcpt_on_dovecot = async function (next, connection, params) {
-  const plugin = this
+/**
+ * @param {(code?: number, msg?: string) => void} next
+ * @param {any} connection
+ * @param {[{ address?: string, host?: string | null } | undefined, ...any[]]} params
+ */
+export async function check_rcpt_on_dovecot(next, connection, params) {
   const txn = connection.transaction
-  if (!txn) return next()
-
   const rcpt = params?.[0]
-  if (!rcpt) return next()
+  if (!txn || !rcpt) return next()
 
   const domain = rcpt.host?.toLowerCase()
-  if (!domain) return next()
+  if (!domain || !rcpt.address) return next()
 
-  let result
+  // Haraka accepts a relaying client's recipients when no plugin decides
+  if (connection.relaying) {
+    if (txn.notes.local_sender) {
+      txn.results.add(this, { pass: 'relaying local_sender' })
+      return next(OK)
+    }
+    txn.results.add(this, { skip: 'rcpt.relaying' })
+    return next()
+  }
+
+  let found
   try {
-    result = await plugin.get_dovecot_response(connection, domain, rcpt.address)
+    found = await this.is_dovecot_user(connection, domain, rcpt.address)
   } catch (err) {
-    connection.logerror(plugin, err.message)
-    txn.results.add(plugin, { err })
+    connection.logerror(this, err.message)
+    txn.results.add(this, { err: `rcpt: ${err.message}` })
     return next(DENYSOFT, 'error validating email address')
   }
 
-  if (result[0] === OK) {
-    txn.results.add(plugin, { pass: `rcpt.${result[1]}` })
+  if (found) {
+    txn.results.add(this, { pass: 'rcpt.found' })
     return next(OK)
   }
 
-  // a client with relaying privileges is sending from a local domain.
-  // Any RCPT is acceptable.
-  if (connection.relaying && txn.notes.local_sender) {
-    txn.results.add(plugin, { pass: 'relaying local_sender' })
-    return next(OK)
-  }
-
-  if (result[0] === undefined) {
-    txn.results.add(plugin, { err: `rcpt.${result[1]}` })
-    return next()
-  }
-
-  // no need to DENY[SOFT] for invalid addresses. If no rcpt_to.* plugin
-  // returns OK, then the address is not accepted.
-  txn.results.add(plugin, { msg: `rcpt.${result[1]}` })
-  next(CONT, result[1])
+  // no need to DENY: unless another rcpt plugin accepts it, Haraka refuses it
+  txn.results.add(this, { msg: 'rcpt.notfound' })
+  next()
 }
 
-// Resolve the connect-options for `domain`: a per-domain socket overrides
-// the global default. Returns either { path } (unix socket) or { host, port }.
-exports.dovecot_socket_options = function (domain) {
+/**
+ * The socket for domain: its own [domain] section, else [main].
+ * @param {string} domain
+ * @returns {{ path?: string, host?: string, port?: number }}
+ */
+export function dovecot_socket_options(domain) {
   const sources = [this.cfg[domain], this.cfg.main].filter(Boolean)
   for (const src of sources) {
     if (src.path) return { path: src.path }
@@ -120,108 +124,71 @@ exports.dovecot_socket_options = function (domain) {
   return {}
 }
 
-exports.get_dovecot_response = function (connection, domain, email) {
-  const plugin = this
-  const options = plugin.dovecot_socket_options(domain)
+/**
+ * Asks Dovecot's auth-userdb (auth-master protocol) whether email is a user.
+ * @param {any} connection
+ * @param {string} domain picks the socket
+ * @param {string} email
+ * @returns {Promise<boolean>}
+ * @throws on a FAIL reply, a connection error, or a timeout
+ */
+export function is_dovecot_user(connection, domain, email) {
+  // a TAB or newline would add fields or requests to the USER line
+  if (/[\t\r\n]/.test(email)) return Promise.resolve(false)
 
-  const socket_address = options.path ?? `${options.host}:${options.port}`
-  connection.logdebug(plugin, `sock: ${socket_address}`)
-
-  // milliseconds before a stuck connection is abandoned with DENYSOFT
-  const timeout = (plugin.cfg.main.timeout || 30) * 1000
-
-  connection.logdebug(plugin, `checking ${email}`)
+  const options = this.dovecot_socket_options(domain)
+  const seconds = Number(this.cfg.main.timeout)
+  const timeout = (seconds > 0 ? seconds : 30) * 1000
+  connection.logdebug(this, `checking ${email}`)
 
   return new Promise((resolve, reject) => {
-    const client = net.connect(options, () => {
-      connection.logprotocol(
-        plugin,
-        `connect to Dovecot auth-userdb:${JSON.stringify(options)}`,
-      )
-    })
-
-    // The original callback API could fire more than once: a second 'data'
-    // chunk, or an 'error' after a response, re-invoked the caller. The
-    // Promise settles exactly once; the guard also prevents writing to or
-    // leaking a socket we are done with.
-    let settled = false
-    function finish(err, result) {
-      if (settled) return
-      settled = true
-      client.end()
-      if (err) return reject(err)
-      resolve(result)
+    const socket = net.connect(options)
+    socket.setEncoding('utf8')
+    const settle = (fn, value) => {
+      socket.destroy()
+      fn(value)
     }
 
-    client.setTimeout(timeout, () => {
-      finish(new Error(`Dovecot auth-userdb timeout after ${timeout}ms`))
+    socket.setTimeout(timeout, () => {
+      settle(
+        reject,
+        new Error(`Dovecot auth-userdb timeout after ${timeout}ms`),
+      )
+    })
+    socket.on('error', (err) => settle(reject, err))
+    socket.on('close', () => {
+      settle(reject, new Error('Dovecot auth-userdb closed without a reply'))
     })
 
-    // Dovecot replies must be parsed per complete protocol record
-    // (newline-terminated), not per TCP chunk. Buffer until a full line
-    // arrives
+    socket.on('connect', () => {
+      connection.logprotocol(this, `connect to Dovecot auth-userdb`)
+      socket.write(`VERSION\t1\t0\nUSER\t1\t${email}\tservice=smtp\n`)
+    })
+
+    // Dovecot greets with VERSION and SPID lines; only a reply to request 1 counts
     let buffer = ''
-    let sentUserRequest = false
+    socket.on('data', (chunk) => {
+      buffer += chunk
+      if (buffer.length > MAX_LINE) {
+        return settle(reject, new Error('Dovecot auth-userdb line too long'))
+      }
+      let nl
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        connection.logprotocol(this, `< ${line}`)
 
-    client
-      .on('data', (chunk) => {
-        connection.logprotocol(plugin, `BODY: ${chunk}`)
-        buffer += chunk.toString()
-        let nl
-        while ((nl = buffer.indexOf('\n')) !== -1) {
-          const line = buffer.slice(0, nl + 1)
-          buffer = buffer.slice(nl + 1)
-          if (
-            plugin.handle_dovecot_line(
-              client,
-              line,
-              email,
-              sentUserRequest,
-              finish,
-            )
-          ) {
-            sentUserRequest = true
-          } else {
-            return // finish() invoked
-          }
+        const [reply, id] = line.split('\t')
+        if (id !== '1') continue
+        switch (reply) {
+          case 'USER':
+            return settle(resolve, true)
+          case 'NOTFOUND':
+            return settle(resolve, false)
+          case 'FAIL':
+            return settle(reject, new Error(`Dovecot auth-userdb: ${line}`))
         }
-      })
-      .on('error', finish)
-      .on('end', () => {
-        connection.logprotocol(plugin, 'closed connect to Dovecot auth-userdb')
-      })
+      }
+    })
   })
-}
-
-// Process one complete dovecot protocol record. Returns true if the caller
-// should keep reading (we sent the USER request and are awaiting the reply);
-// false if the response has been finalized (finish() was invoked).
-exports.handle_dovecot_line = function (
-  client,
-  line,
-  email,
-  sentUserRequest,
-  finish,
-) {
-  const arr = this.check_dovecot_response(line)
-  if (!sentUserRequest && arr[0] === CONT) {
-    client.write(`VERSION\t1\t0\nUSER\t1\t${email}\tservice=smtp\n`)
-    return true
-  }
-  finish(undefined, arr)
-  return false
-}
-
-exports.check_dovecot_response = function (data) {
-  if (data.match(/^VERSION\t\d+\t/i) && data.slice(-1) === '\n') {
-    return [CONT, 'Send now username to check process.']
-  } else if (data.match(/^USER\t1/i) && data.slice(-1) === '\n') {
-    return [OK, 'Mailbox found.']
-  } else if (data.match(/^FAIL\t1/i) && data.slice(-1) === '\n') {
-    return [
-      DENYSOFT,
-      'Temporarily undeliverable: internal communication broken',
-    ]
-  }
-  return [undefined, 'Mailbox not found.']
 }

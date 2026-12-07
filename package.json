@@ -1,6 +1,6 @@
 {
   "name": "haraka-plugin-dovecot",
-  "version": "0.3.1",
+  "version": "1.0.0",
   "description": "Haraka mail plugin to communicate with Dovecot. Exist Mailbox and SMTP AUTH",
   "author": {
     "name": "Josef Fr�hle",
@@ -9,12 +9,14 @@
   },
   "files": [
     "CHANGELOG.md",
-    "config"
+    "config",
+    "index.js",
+    "types"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
-  "main": "index.js",
+  "main": "./index.js",
   "homepage": "https://github.com/haraka/haraka-plugin-dovecot",
   "keywords": [
     "email",
@@ -32,29 +34,48 @@
   "scripts": {
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
     "format": "npm run prettier:fix && npm run lint:fix",
-    "lint": "npx eslint *.js test",
-    "lint:fix": "npx eslint *.js test --fix",
+    "lint": "eslint *.js test",
+    "lint:fix": "eslint --fix *.js test",
     "prettier": "npx prettier . --check",
     "prettier:fix": "npx prettier . --write --log-level=warn",
     "qlty": "qlty smells --all",
-    "test": "node --test",
-    "test:coverage": "HARAKA_COVERAGE=1 node --test --experimental-test-coverage --test-coverage-exclude=package.json --test-coverage-exclude=test/*.js",
-    "test:coverage:lcov": "mkdir -p coverage && node --test --experimental-test-coverage --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.js",
-    "test:only": "node --test --test-only",
+    "test": "npm run test:types && node --test test/*.js",
+    "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=\"index.js\" test/*.js",
+    "test:coverage:lcov": "mkdir -p coverage && node --test --experimental-test-coverage --test-coverage-include=\"index.js\" --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.js",
     "versions": "npx npm-dep-mgr check",
-    "versions:fix": "npx npm-dep-mgr update"
+    "versions:fix": "npx npm-dep-mgr update",
+    "test:types": "npm run types && tsc -p test/types",
+    "types": "tsc -p tsconfig.json",
+    "prepack": "npm run types"
   },
   "repository": {
     "type": "git",
     "url": "git://github.com/haraka/haraka-plugin-dovecot.git"
   },
   "devDependencies": {
-    "@haraka/eslint-config": "^3.0.0",
-    "haraka-test-fixtures": "^1.7.0"
+    "@haraka/eslint-config": "^3.0.1",
+    "@haraka/test-fixtures": "^2.0.1",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   },
   "license": "MIT",
   "prettier": {
     "singleQuote": true,
     "semi": false
+  },
+  "dependencies": {
+    "@haraka/constants": "^2.0.0"
+  },
+  "type": "module",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

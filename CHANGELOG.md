@@ -2,6 +2,22 @@
 
 ### Unreleased
 
+### [1.0.0] - 2026-12-07
+
+- change: ESM, requires Node 24; .d.ts from JSDoc
+- change: is_dovecot_user() replaces get_dovecot_response()
+- change: results are rcpt.found, rcpt.notfound, mail_from.found, mail_from.notfound
+- fix: find users on a real Dovecot, which greets with VERSION and SPID
+- fix: defer a recipient on a FAIL reply
+- fix: an error when Dovecot closes without a reply, not a timeout
+- fix: look up MAIL FROM only for a relaying client, as documented
+- fix: leave a relaying client's recipients to Haraka
+- fix: don't send the error details to the client
+- fix: never send an address with a TAB or newline
+- fix: a timeout that isn't positive is 30 seconds
+- doc(README): how it works, and each setting
+- dep: @haraka/constants 2, @haraka/test-fixtures 2
+
 ### [0.3.1] - 2026-05-29
 
 - fix: buffer auth-userdb replies per newline
@@ -45,3 +61,4 @@
 [0.2.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v0.2.0
 [0.3.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v0.3.0
 [0.3.1]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v0.3.1
+[1.0.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v1.0.0
