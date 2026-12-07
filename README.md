@@ -16,9 +16,11 @@ A relaying client's recipients aren't looked up: Haraka accepts them unless anot
 
 ### LMTP delivery
 
-With an LMTP socket set, the plugin also delivers the mail. The domain of each recipient Dovecot finds is marked for LMTP, and a relaying client's recipients are looked up for this too. Only a user Dovecot knows by the full address counts, as with the default `auth_username_format = %Lu`: with `%Ln`, `bob@gmail.com` would be the local `bob`. When every recipient's domain is marked, the plugin queues the message to Haraka's outbound, which delivers it to Dovecot's LMTP socket. A message with any other recipient is left to the other queue plugins. Whenever outbound delivers a message, including a relaying client's, the marked domains go to Dovecot by LMTP and the others to their MX.
+With an LMTP socket set, the plugin also delivers the mail. A message with a recipient Dovecot finds is queued to Haraka's outbound, as a relaying client's message is by default. Outbound delivers each domain on its own, and asks the plugin where: a domain with a Dovecot user goes to Dovecot's LMTP socket, and any other to its MX. So a message can mix local recipients, at any number of domains, with remote ones, such as alias targets that forward.
 
-Every recipient at a marked domain goes to Dovecot, so another plugin's recipient there that Dovecot doesn't know is bounced. If LMTP is turned off while messages for a marked domain are queued, they wait until it's set up again.
+A domain has a Dovecot user when Dovecot found one of its recipients at RCPT, or finds one when outbound asks. Only a user Dovecot knows by the full address counts, as with the default `auth_username_format = %Lu`: with `%Ln`, `bob@gmail.com` would be the local `bob`. If Dovecot can't be asked, or LMTP is turned off while messages for a local domain are queued, delivery is retried later, since an MX lookup would find this host.
+
+Every recipient at a domain with a Dovecot user goes to Dovecot, so another plugin's recipient there that Dovecot doesn't know is bounced.
 
 List `dovecot` before the other queue plugins in `config/plugins`. A message another plugin set `queue.wants` for is left to that plugin. Don't also enable `queue/lmtp`, which sends every domain of a message to LMTP.
 

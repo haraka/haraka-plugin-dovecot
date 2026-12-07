@@ -438,55 +438,11 @@ describe('LMTP delivery', () => {
     assert.equal(notes().dovecot_lmtp, undefined)
   })
 
-  describe('a relaying client', () => {
-    beforeEach(() => {
-      connection.relaying = true
-    })
-
-    it('marks a recipient Dovecot finds', async () => {
-      const { rc } = await run('check_rcpt_on_dovecot', addr())
-      assert.equal(rc, undefined)
-      assert.deepEqual(notes().dovecot_lmtp, ['example.com'])
-    })
-
-    it('still accepts for a local sender', async () => {
-      notes().local_sender = true
-      const { rc } = await run('check_rcpt_on_dovecot', addr())
-      assert.equal(rc, OK)
-      assert.deepEqual(notes().dovecot_lmtp, ['example.com'])
-    })
-
-    it('marks nothing when Dovecot knows the user by another name', async () => {
-      plugin.dovecot_user = async (c, d, email) => email.split('@')[0]
-      await run('check_rcpt_on_dovecot', addr('bob@gmail.com'))
-      assert.equal(notes().dovecot_lmtp, undefined)
-    })
-
-    it('marks nothing for a recipient Dovecot does not find', async () => {
-      plugin.dovecot_user = async () => undefined
-      await run('check_rcpt_on_dovecot', addr('x@remote.example'))
-      assert.equal(notes().dovecot_lmtp, undefined)
-    })
-
-    it('does not look up a recipient when LMTP is not set up', async () => {
-      plugin.cfg = { main: {} }
-      plugin.dovecot_user = () => assert.fail('looked up')
-      await run('check_rcpt_on_dovecot', addr())
-      assert.equal(notes().dovecot_lmtp, undefined)
-    })
-
-    it('records an error, and does not defer', async () => {
-      plugin.dovecot_user = async () => {
-        throw new Error('connect ENOENT')
-      }
-      const { rc } = await run('check_rcpt_on_dovecot', addr())
-      assert.equal(rc, undefined)
-      assert.equal(notes().dovecot_lmtp, undefined)
-      assert.match(
-        connection.transaction.results.get('dovecot').err.join(),
-        /ENOENT/,
-      )
-    })
+  it("does not look up a relaying client's recipient at RCPT", async () => {
+    connection.relaying = true
+    plugin.dovecot_user = () => assert.fail('looked up')
+    await run('check_rcpt_on_dovecot', addr())
+    assert.equal(notes().dovecot_lmtp, undefined)
   })
 
   describe('queue_to_lmtp', () => {
@@ -527,16 +483,16 @@ describe('LMTP delivery', () => {
       assert.equal(queued, undefined)
     })
 
-    it('leaves a message with a recipient not by LMTP', async () => {
+    it('hands a message with a remote recipient to outbound too', async () => {
       plugin.cfg = {
         main: {},
         'example.com': { lmtp_path: '/run/dovecot/lmtp' },
       }
-      await accept('a@example.com', 'b@example.net')
-      assert.deepEqual(notes().dovecot_lmtp, ['example.com'])
+      await accept('a@example.com')
+      connection.transaction.rcpt_to.push(addr('x@remote.example')[0])
       const { rc } = await run('queue_to_lmtp')
-      assert.equal(rc, undefined)
-      assert.equal(queued, undefined)
+      assert.equal(rc, OK)
+      assert.equal(queued, connection.transaction)
     })
 
     it('leaves a message another plugin wants', async () => {
@@ -555,20 +511,33 @@ describe('LMTP delivery', () => {
   })
 
   describe('lmtp_mx', () => {
-    const hmail = (domains) => ({ todo: { notes: { dovecot_lmtp: domains } } })
-    const mx = (domains, domain = 'example.com') =>
-      callHook(plugin, 'lmtp_mx', hmail(domains), domain)
+    let logged
+    const hmail = (domains, rcpts = ['user@example.com']) => ({
+      todo: {
+        notes: { dovecot_lmtp: domains },
+        rcpt_to: rcpts.map((r) => addr(r)[0]),
+      },
+      logerror: (p, msg) => logged.push(msg),
+    })
+    const mx = (domains, domain = 'example.com', rcpts) =>
+      callHook(plugin, 'lmtp_mx', hmail(domains, rcpts), domain)
+    const lmtp = {
+      using_lmtp: true,
+      priority: 0,
+      exchange: '127.0.0.1',
+      port: 24,
+      path: '/run/dovecot/lmtp',
+    }
 
-    it('routes a marked domain to the LMTP socket', async () => {
+    beforeEach(() => {
+      logged = []
+    })
+
+    it('routes a marked domain to the LMTP socket, without a lookup', async () => {
+      plugin.dovecot_user = () => assert.fail('looked up')
       assert.deepEqual(await mx(['example.com'], 'EXAMPLE.com'), {
         rc: OK,
-        msg: {
-          using_lmtp: true,
-          priority: 0,
-          exchange: '127.0.0.1',
-          port: 24,
-          path: '/run/dovecot/lmtp',
-        },
+        msg: lmtp,
       })
     })
 
@@ -580,8 +549,45 @@ describe('LMTP delivery', () => {
       assert.equal(msg.path, undefined)
     })
 
-    it('leaves other domains to an MX lookup', async () => {
-      assert.equal((await mx(['example.com'], 'example.net')).rc, undefined)
+    it('routes a domain that is not marked when Dovecot finds a recipient', async () => {
+      const asked = []
+      plugin.dovecot_user = async (c, d, email) => {
+        asked.push(email)
+        return email.startsWith('b@') ? email : undefined
+      }
+      const rcpts = ['a@example.org', 'b@example.org', 'c@example.org']
+      assert.deepEqual(await mx(undefined, 'example.org', rcpts), {
+        rc: OK,
+        msg: lmtp,
+      })
+      assert.deepEqual(asked, ['a@example.org', 'b@example.org'])
+    })
+
+    it('leaves a domain without a Dovecot user to an MX lookup', async () => {
+      plugin.dovecot_user = async () => undefined
+      assert.equal((await mx(['example.com'], 'gmail.com')).rc, undefined)
+    })
+
+    it('leaves a domain whose user Dovecot knows by another name', async () => {
+      plugin.dovecot_user = async (c, d, email) => email.split('@')[0]
+      const { rc } = await mx(undefined, 'gmail.com', ['bob@gmail.com'])
+      assert.equal(rc, undefined)
+    })
+
+    it('defers when Dovecot fails to answer', async () => {
+      plugin.dovecot_user = async () => {
+        throw new Error('connect ENOENT')
+      }
+      assert.deepEqual(await mx(undefined, 'example.org'), {
+        rc: DENYSOFT,
+        msg: 'Dovecot lookup for example.org failed',
+      })
+      assert.deepEqual(logged, ['connect ENOENT'])
+    })
+
+    it('does not look up a domain when LMTP is not set up', async () => {
+      plugin.cfg = { main: {} }
+      plugin.dovecot_user = () => assert.fail('looked up')
       assert.equal((await mx(undefined)).rc, undefined)
     })
 
