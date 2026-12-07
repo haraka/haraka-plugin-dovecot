@@ -84,6 +84,14 @@ describe('is_dovecot_user', () => {
     assert.equal(await lookup(), true)
   })
 
+  it('dovecot_user resolves the user name in the reply', async () => {
+    await useTcp(answer('USER\t1\tUser@Example.com\tuid=1000\n'))
+    assert.equal(
+      await plugin.dovecot_user(connection, 'example.com', 'user@example.com'),
+      'User@Example.com',
+    )
+  })
+
   it('a NOTFOUND reply is not a user', async () => {
     await useTcp(answer('NOTFOUND\t1\n'))
     assert.equal(await lookup(), false)
@@ -255,7 +263,7 @@ describe('check_mail_on_dovecot', () => {
 
   it('skips when check_outbound is off', async () => {
     plugin.cfg.main.check_outbound = false
-    plugin.is_dovecot_user = () => assert.fail('looked up')
+    plugin.dovecot_user = () => assert.fail('looked up')
     assert.deepEqual(await run('check_mail_on_dovecot', addr()), {
       rc: undefined,
       msg: undefined,
@@ -264,7 +272,7 @@ describe('check_mail_on_dovecot', () => {
 
   it('skips a client that is not relaying', async () => {
     connection.relaying = false
-    plugin.is_dovecot_user = () => assert.fail('looked up')
+    plugin.dovecot_user = () => assert.fail('looked up')
     const { rc } = await run('check_mail_on_dovecot', addr())
     assert.equal(rc, undefined)
   })
@@ -280,21 +288,21 @@ describe('check_mail_on_dovecot', () => {
   })
 
   it('marks a local sender', async () => {
-    plugin.is_dovecot_user = async () => true
+    plugin.dovecot_user = async (c, d, email) => email
     const { rc } = await run('check_mail_on_dovecot', addr())
     assert.equal(rc, undefined)
     assert.equal(connection.transaction.notes.local_sender, true)
   })
 
   it('passes a sender that is not local', async () => {
-    plugin.is_dovecot_user = async () => false
+    plugin.dovecot_user = async () => undefined
     const { rc } = await run('check_mail_on_dovecot', addr())
     assert.equal(rc, undefined)
     assert.equal(connection.transaction.notes.local_sender, undefined)
   })
 
   it('continues on an error, and records it', async () => {
-    plugin.is_dovecot_user = async () => {
+    plugin.dovecot_user = async () => {
       throw new Error('connect ENOENT /var/run/dovecot/auth-userdb')
     }
     const { rc } = await run('check_mail_on_dovecot', addr())
@@ -326,7 +334,7 @@ describe('check_rcpt_on_dovecot', () => {
   })
 
   it('accepts a user', async () => {
-    plugin.is_dovecot_user = async () => true
+    plugin.dovecot_user = async (c, d, email) => email
     const { rc } = await run('check_rcpt_on_dovecot', addr())
     assert.equal(rc, OK)
     assert.ok(
@@ -335,7 +343,7 @@ describe('check_rcpt_on_dovecot', () => {
   })
 
   it('leaves the decision to other plugins for an unknown user', async () => {
-    plugin.is_dovecot_user = async () => false
+    plugin.dovecot_user = async () => undefined
     const { rc } = await run('check_rcpt_on_dovecot', addr())
     assert.equal(rc, undefined)
     assert.ok(
@@ -346,14 +354,14 @@ describe('check_rcpt_on_dovecot', () => {
   it('accepts any recipient from a relaying local sender, without a lookup', async () => {
     connection.relaying = true
     connection.transaction.notes.local_sender = true
-    plugin.is_dovecot_user = () => assert.fail('looked up')
+    plugin.dovecot_user = () => assert.fail('looked up')
     const { rc } = await run('check_rcpt_on_dovecot', addr('x@remote.example'))
     assert.equal(rc, OK)
   })
 
   it('leaves a relaying client to Haraka, without a lookup', async () => {
     connection.relaying = true
-    plugin.is_dovecot_user = () => assert.fail('looked up')
+    plugin.dovecot_user = () => assert.fail('looked up')
     const { rc } = await run('check_rcpt_on_dovecot', addr('x@remote.example'))
     assert.equal(rc, undefined)
     assert.ok(
@@ -362,7 +370,7 @@ describe('check_rcpt_on_dovecot', () => {
   })
 
   it('defers on an error, without its details', async () => {
-    plugin.is_dovecot_user = async () => {
+    plugin.dovecot_user = async () => {
       throw new Error('connect ENOENT /var/run/dovecot/auth-userdb')
     }
     assert.deepEqual(await run('check_rcpt_on_dovecot', addr()), {
@@ -393,7 +401,7 @@ describe('LMTP delivery', () => {
 
   beforeEach(() => {
     plugin.cfg = { main: { lmtp_path: '/run/dovecot/lmtp' } }
-    plugin.is_dovecot_user = async () => true
+    plugin.dovecot_user = async (c, d, email) => email
   })
 
   it('marks the domain of each recipient Dovecot finds, once', async () => {
@@ -404,6 +412,20 @@ describe('LMTP delivery', () => {
     assert.equal(notes().get('queue.wants'), undefined)
   })
 
+  it('marks nothing when Dovecot knows the user by another name', async () => {
+    plugin.dovecot_user = async (c, d, email) => email.split('@')[0]
+    const { rc } = await run('check_rcpt_on_dovecot', addr('bob@gmail.com'))
+    assert.equal(rc, OK)
+    assert.equal(notes().dovecot_lmtp, undefined)
+    assert.ok(
+      connection.transaction.results.has(
+        'dovecot',
+        'msg',
+        'lmtp: Dovecot knows bob@gmail.com as bob',
+      ),
+    )
+  })
+
   it('marks nothing when LMTP is not set up', async () => {
     plugin.cfg = { main: {} }
     await run('check_rcpt_on_dovecot', addr())
@@ -411,7 +433,7 @@ describe('LMTP delivery', () => {
   })
 
   it('marks nothing for a recipient Dovecot does not find', async () => {
-    plugin.is_dovecot_user = async () => false
+    plugin.dovecot_user = async () => undefined
     await run('check_rcpt_on_dovecot', addr())
     assert.equal(notes().dovecot_lmtp, undefined)
   })
@@ -434,21 +456,27 @@ describe('LMTP delivery', () => {
       assert.deepEqual(notes().dovecot_lmtp, ['example.com'])
     })
 
+    it('marks nothing when Dovecot knows the user by another name', async () => {
+      plugin.dovecot_user = async (c, d, email) => email.split('@')[0]
+      await run('check_rcpt_on_dovecot', addr('bob@gmail.com'))
+      assert.equal(notes().dovecot_lmtp, undefined)
+    })
+
     it('marks nothing for a recipient Dovecot does not find', async () => {
-      plugin.is_dovecot_user = async () => false
+      plugin.dovecot_user = async () => undefined
       await run('check_rcpt_on_dovecot', addr('x@remote.example'))
       assert.equal(notes().dovecot_lmtp, undefined)
     })
 
     it('does not look up a recipient when LMTP is not set up', async () => {
       plugin.cfg = { main: {} }
-      plugin.is_dovecot_user = () => assert.fail('looked up')
+      plugin.dovecot_user = () => assert.fail('looked up')
       await run('check_rcpt_on_dovecot', addr())
       assert.equal(notes().dovecot_lmtp, undefined)
     })
 
     it('records an error, and does not defer', async () => {
-      plugin.is_dovecot_user = async () => {
+      plugin.dovecot_user = async () => {
         throw new Error('connect ENOENT')
       }
       const { rc } = await run('check_rcpt_on_dovecot', addr())

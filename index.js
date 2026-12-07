@@ -103,18 +103,18 @@ export async function check_rcpt_on_dovecot(next, connection, params) {
     return next()
   }
 
-  let found
+  let user
   try {
-    found = await this.is_dovecot_user(connection, domain, rcpt.address)
+    user = await this.dovecot_user(connection, domain, rcpt.address)
   } catch (err) {
     connection.logerror(this, err.message)
     txn.results.add(this, { err: `rcpt: ${err.message}` })
     return next(DENYSOFT, 'error validating email address')
   }
 
-  if (found) {
+  if (user !== undefined) {
     txn.results.add(this, { pass: 'rcpt.found' })
-    if (this.lmtp_options(domain)) this.deliver_by_lmtp(txn, domain)
+    this.mark_lmtp(txn, domain, rcpt.address, user)
     return next(OK)
   }
 
@@ -134,10 +134,10 @@ export async function check_rcpt_on_dovecot(next, connection, params) {
 export async function mark_relayed_lmtp(connection, txn, domain, email) {
   if (!this.lmtp_options(domain)) return
   try {
-    if (await this.is_dovecot_user(connection, domain, email)) {
-      txn.results.add(this, { pass: 'rcpt.relaying.found' })
-      this.deliver_by_lmtp(txn, domain)
-    }
+    const user = await this.dovecot_user(connection, domain, email)
+    if (user === undefined) return
+    txn.results.add(this, { pass: 'rcpt.relaying.found' })
+    this.mark_lmtp(txn, domain, email, user)
   } catch (err) {
     // the recipient is still accepted, and its MX tried
     connection.logerror(this, err.message)
@@ -188,6 +188,24 @@ export function lmtp_options(domain) {
       }
     }
   }
+}
+
+/**
+ * Marks domain for LMTP when Dovecot knows the user by the full address.
+ * With an auth_username_format such as %Ln, bob@gmail.com would be the
+ * local bob, and gmail.com mail would be delivered here.
+ * @param {any} txn
+ * @param {string} domain
+ * @param {string} email
+ * @param {string} user the user name in Dovecot's reply
+ */
+export function mark_lmtp(txn, domain, email, user) {
+  if (!this.lmtp_options(domain)) return
+  if (user.toLowerCase() !== email.toLowerCase()) {
+    txn.results.add(this, { msg: `lmtp: Dovecot knows ${email} as ${user}` })
+    return
+  }
+  this.deliver_by_lmtp(txn, domain)
 }
 
 /**
@@ -250,16 +268,28 @@ export function lmtp_mx(next, hmail, domain) {
 }
 
 /**
- * Asks Dovecot's auth-userdb (auth-master protocol) whether email is a user.
+ * Asks Dovecot's auth-userdb whether email is a user.
  * @param {any} connection
  * @param {string} domain picks the socket
  * @param {string} email
  * @returns {Promise<boolean>}
  * @throws on a FAIL reply, a connection error, or a timeout
  */
-export function is_dovecot_user(connection, domain, email) {
+export async function is_dovecot_user(connection, domain, email) {
+  return (await this.dovecot_user(connection, domain, email)) !== undefined
+}
+
+/**
+ * Asks Dovecot's auth-userdb (auth-master protocol) for email's user.
+ * @param {any} connection
+ * @param {string} domain picks the socket
+ * @param {string} email
+ * @returns {Promise<string | undefined>} the user name Dovecot replies with, or undefined when email isn't a user
+ * @throws on a FAIL reply, a connection error, or a timeout
+ */
+export function dovecot_user(connection, domain, email) {
   // a TAB or newline would add fields or requests to the USER line
-  if (/[\t\r\n]/.test(email)) return Promise.resolve(false)
+  if (/[\t\r\n]/.test(email)) return Promise.resolve(undefined)
 
   const options = this.dovecot_socket_options(domain)
   const seconds = Number(this.cfg.main.timeout)
@@ -303,13 +333,13 @@ export function is_dovecot_user(connection, domain, email) {
         buffer = buffer.slice(nl + 1)
         connection.logprotocol(this, `< ${line}`)
 
-        const [reply, id] = line.split('\t')
+        const [reply, id, user = ''] = line.split('\t')
         if (id !== '1') continue
         switch (reply) {
           case 'USER':
-            return settle(resolve, true)
+            return settle(resolve, user)
           case 'NOTFOUND':
-            return settle(resolve, false)
+            return settle(resolve, undefined)
           case 'FAIL':
             return settle(reject, new Error(`Dovecot auth-userdb: ${line}`))
         }

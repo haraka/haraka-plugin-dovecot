@@ -16,7 +16,7 @@ A relaying client's recipients aren't looked up: Haraka accepts them unless anot
 
 ### LMTP delivery
 
-With an LMTP socket set, the plugin also delivers the mail. The domain of each recipient Dovecot finds is marked for LMTP, and a relaying client's recipients are looked up for this too. When every recipient's domain is marked, the plugin queues the message to Haraka's outbound, which delivers it to Dovecot's LMTP socket. A message with any other recipient is left to the other queue plugins. Whenever outbound delivers a message, including a relaying client's, the marked domains go to Dovecot by LMTP and the others to their MX.
+With an LMTP socket set, the plugin also delivers the mail. The domain of each recipient Dovecot finds is marked for LMTP, and a relaying client's recipients are looked up for this too. Only a user Dovecot knows by the full address counts, as with the default `auth_username_format = %Lu`: with `%Ln`, `bob@gmail.com` would be the local `bob`. When every recipient's domain is marked, the plugin queues the message to Haraka's outbound, which delivers it to Dovecot's LMTP socket. A message with any other recipient is left to the other queue plugins. Whenever outbound delivers a message, including a relaying client's, the marked domains go to Dovecot by LMTP and the others to their MX.
 
 Every recipient at a marked domain goes to Dovecot, so another plugin's recipient there that Dovecot doesn't know is bounced. If LMTP is turned off while messages for a marked domain are queued, they wait until it's set up again.
 
