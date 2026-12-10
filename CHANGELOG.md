@@ -5,6 +5,7 @@
 ### [1.1.0] - 2026-12-07
 
 - feat: deliver to Dovecot by LMTP
+- feat: answer the route hook
 - doc(README): Dovecot auth-userdb and LMTP setup
 
 ### [1.0.0] - 2026-12-07

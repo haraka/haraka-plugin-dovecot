@@ -10,6 +10,7 @@ export function register() {
   this.register_hook('rcpt', 'check_rcpt_on_dovecot')
   this.register_hook('mail', 'check_mail_on_dovecot')
   this.register_hook('queue', 'queue_to_lmtp')
+  this.register_hook('route', 'lmtp_route')
   this.register_hook('get_mx', 'lmtp_mx')
 }
 
@@ -227,11 +228,38 @@ export function queue_to_lmtp(next, connection) {
  * Routes a domain with a Dovecot user to its LMTP socket, and lets other
  * domains fall through to an MX lookup. A domain not marked at RCPT, such
  * as a relaying client's or an alias target's added at DATA, is looked up.
+ * Asked on every delivery attempt, before get_mx, on a Haraka with the
+ * outbound route hook.
+ * @param {(code?: number, changes?: object | string) => void} next
+ * @param {any} hmail
+ * @param {{ domain: string }} route
+ */
+export function lmtp_route(next, hmail, route) {
+  this.find_lmtp(
+    (code, value) =>
+      code === OK ? next(OK, { relay: value }) : next(code, value),
+    hmail,
+    route.domain,
+  )
+}
+
+/**
+ * lmtp_route, for a Haraka without the outbound route hook.
  * @param {(code?: number, mx?: object | string) => void} next
  * @param {any} hmail
  * @param {string} domain
  */
-export async function lmtp_mx(next, hmail, domain) {
+export function lmtp_mx(next, hmail, domain) {
+  if (hmail?.route) return next() // lmtp_route already answered
+  return this.find_lmtp(next, hmail, domain)
+}
+
+/**
+ * @param {(code?: number, mx?: object | string) => void} next
+ * @param {any} hmail
+ * @param {string} domain
+ */
+export async function find_lmtp(next, hmail, domain) {
   const name = domain?.toLowerCase()
   const todo = hmail?.todo
   if (!name || !todo) return next()

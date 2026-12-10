@@ -64,6 +64,7 @@ describe('register', () => {
       rcpt: ['check_rcpt_on_dovecot'],
       mail: ['check_mail_on_dovecot'],
       queue: ['queue_to_lmtp'],
+      route: ['lmtp_route'],
       get_mx: ['lmtp_mx'],
     })
   })
@@ -597,6 +598,46 @@ describe('LMTP delivery', () => {
         rc: DENYSOFT,
         msg: 'LMTP for example.com is not set up',
       })
+    })
+  })
+
+  describe('lmtp_route', () => {
+    const hmail = (domains, rcpts = ['user@example.com']) => ({
+      todo: {
+        notes: { dovecot_lmtp: domains },
+        rcpt_to: rcpts.map((r) => addr(r)[0]),
+      },
+      logerror: () => {},
+    })
+    const route = (domains, domain = 'example.com') =>
+      callHook(plugin, 'lmtp_route', hmail(domains), { domain })
+
+    it('relays a marked domain to the LMTP socket', async () => {
+      const { rc, msg } = await route(['example.com'])
+      assert.equal(rc, OK)
+      assert.equal(msg.relay.path, '/run/dovecot/lmtp')
+      assert.equal(msg.relay.using_lmtp, true)
+    })
+
+    it('leaves a domain without a Dovecot user to get_mx', async () => {
+      plugin.dovecot_user = async () => undefined
+      assert.equal((await route(['example.com'], 'gmail.com')).rc, undefined)
+    })
+
+    it('defers a marked domain once LMTP is off', async () => {
+      plugin.cfg = { main: {} }
+      assert.deepEqual(await route(['example.com']), {
+        rc: DENYSOFT,
+        msg: 'LMTP for example.com is not set up',
+      })
+    })
+
+    it('lmtp_mx leaves the domain to lmtp_route when core has the hook', async () => {
+      const h = { ...hmail(['example.com']), route: { domain: 'example.com' } }
+      assert.equal(
+        (await callHook(plugin, 'lmtp_mx', h, 'example.com')).rc,
+        undefined,
+      )
     })
   })
 })
