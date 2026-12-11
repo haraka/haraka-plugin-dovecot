@@ -2,6 +2,12 @@
 
 ### Unreleased
 
+### [1.1.0] - 2026-12-07
+
+- feat: deliver to Dovecot by LMTP
+- feat: answer the route hook
+- doc(README): Dovecot auth-userdb and LMTP setup
+
 ### [1.0.0] - 2026-12-07
 
 - change: ESM, requires Node 24; .d.ts from JSDoc
@@ -62,3 +68,4 @@
 [0.3.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v0.3.0
 [0.3.1]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v0.3.1
 [1.0.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v1.0.0
+[1.1.0]: https://github.com/haraka/haraka-plugin-dovecot/releases/tag/v1.1.0
